@@ -9,7 +9,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use rand::{RngCore, rngs::OsRng};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::{
     collections::BTreeSet,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -718,11 +718,17 @@ fn verify_id_token(
     {
         return Err("iat is in the future".into());
     }
-    // at_hash: left half of the SHA-256 of the access token (all allowed
-    // algorithms use a 256-bit hash).
     if let Some(at_hash) = &claims.at_hash {
-        let digest = Sha256::digest(access_token.as_bytes());
-        if *at_hash != URL_SAFE_NO_PAD.encode(&digest[..16]) {
+        // Ed25519 (EdDSA) uses SHA-512; the 256-bit JOSE algorithms use SHA-256.
+        let access_token = access_token.as_bytes();
+        let expected = match header.alg {
+            Algorithm::EdDSA => URL_SAFE_NO_PAD.encode(&Sha512::digest(access_token)[..32]),
+            Algorithm::RS256 | Algorithm::ES256 => {
+                URL_SAFE_NO_PAD.encode(&Sha256::digest(access_token)[..16])
+            }
+            _ => return Err("unsupported at_hash algorithm".into()),
+        };
+        if *at_hash != expected {
             return Err("at_hash mismatch".into());
         }
     }
@@ -957,7 +963,32 @@ GyIBZfMLy9B1L+2HsYLxvX7bom7CNl3VFkNuuBspm8azyzWGC+w=
 
     #[test]
     fn valid_rs256_token_verifies() {
-        assert_eq!(verify(&mint("k1", &claims())).unwrap().sub, "u1");
+        let mut claims = claims();
+        claims["at_hash"] = "sda5G2fCr6XjIpiNlGJjjQ".into();
+        assert_eq!(verify(&mint("k1", &claims)).unwrap().sub, "u1");
+    }
+
+    #[test]
+    fn eddsa_token_requires_sha512_access_token_hash() {
+        // RFC 8032 test vector 1, encoded as PKCS#8 and a public JWK.
+        let key = hex::decode(concat!(
+            "302e020100300506032b657004220420",
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        ))
+        .unwrap();
+        let key = jsonwebtoken::EncodingKey::from_ed_der(&key);
+        let keys = serde_json::from_value(serde_json::json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        }]}))
+        .unwrap();
+        let header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        let mut claims = claims();
+        claims["at_hash"] = "dTR5nNqNrsxqjWP_lCTH2ESWpeTv9f1yZraJ_wsSjjE".into();
+        let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        let verify =
+            |access_token| verify_id_token(&token, &keys, ISS, CLIENT, Some("n1"), access_token);
+        assert!(verify("at").is_ok());
+        assert_eq!(verify("different").unwrap_err(), "at_hash mismatch");
     }
 
     #[test]
